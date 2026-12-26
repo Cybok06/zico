@@ -60,6 +60,7 @@ def debit_wallets_for_order(
     note: str,
     meta: Dict[str, Any] | None = None,
     allow_negative: bool = False,
+    afa_admin_overdraft: float = 0.0,
     negative_balance_limit: float | None = ADMIN_WALLET_NEGATIVE_LIMIT,
 ) -> Tuple[bool, str, List[Dict[str, Any]]]:
     grouped = grouped_wallet_debits(debits)
@@ -71,20 +72,25 @@ def debit_wallets_for_order(
     applied: List[Dict[str, Any]] = []
     meta = dict(meta or {})
 
-    if not allow_negative:
-        for row in grouped:
-            bal_doc = balances_col.find_one({"user_id": row["user_id"]}, {"amount": 1})
-            current = money((bal_doc or {}).get("amount"))
-            if current < money(row["amount"]):
-                return False, f"Insufficient wallet balance for {', '.join(row['labels'])}.", []
-    elif negative_balance_limit is not None:
-        floor = money(negative_balance_limit)
-        for row in grouped:
-            amount = money(row["amount"])
-            bal_doc = balances_col.find_one({"user_id": row["user_id"]}, {"amount": 1})
-            current = money((bal_doc or {}).get("amount"))
-            if money(current - amount) < floor:
+    def minimum_before(row):
+        amount = money(row["amount"])
+        exempt = min(amount, afa_admin_overdraft) if row["labels"] == ["admin_base_debit"] else 0.0
+        if exempt > 0 and exempt == amount:
+            return None
+        if allow_negative and negative_balance_limit is None:
+            return None
+        floor = negative_balance_limit if allow_negative else 0.0
+        return money(amount - exempt + floor)
+
+    for row in grouped:
+        required = minimum_before(row)
+        if required is None:
+            continue
+        bal_doc = balances_col.find_one({"user_id": row["user_id"]}, {"amount": 1})
+        if money((bal_doc or {}).get("amount")) < required:
+            if allow_negative:
                 return False, WALLET_OVERDRAFT_LIMIT_MESSAGE, []
+            return False, f"Insufficient wallet balance for {', '.join(row['labels'])}.", []
 
     for row in grouped:
         amount = money(row["amount"])
@@ -95,16 +101,18 @@ def debit_wallets_for_order(
             "$inc": {"amount": -amount},
             "$set": {"updated_at": now, "admin_id": admin_oid or row["user_id"]},
         }
-        if allow_negative:
+        required = minimum_before(row)
+        create_wallet = required is None or (allow_negative and before_doc is None and required <= 0)
+        if create_wallet:
             update_doc["$setOnInsert"] = {
                 "user_id": row["user_id"],
                 "currency": "GHS",
                 "created_at": now,
             }
         else:
-            update_filter["amount"] = {"$gte": amount}
+            update_filter["amount"] = {"$gte": required}
 
-        result = balances_col.update_one(update_filter, update_doc, upsert=allow_negative)
+        result = balances_col.update_one(update_filter, update_doc, upsert=create_wallet)
         if not (result.modified_count or getattr(result, "upserted_id", None)):
             for done in applied:
                 balances_col.update_one(

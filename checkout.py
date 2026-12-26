@@ -3276,6 +3276,8 @@ def _process_checkout_core(
             order_id=order_id,
             admin_id=admin_id,
             source="customer_dashboard_checkout",
+            afa_admin_overdraft=round(sum(_money(it.get("admin_base_amount")) for it in results
+                                         if _money(it.get("amount")) > 0 and _is_afa_registration_item(it)), 2),
             note="Order wallet debit",
             meta={
                 "admin_wallet_debit_total": admin_wallet_debit_total,

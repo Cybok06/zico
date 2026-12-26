@@ -2096,6 +2096,7 @@ def api_store_afa_register(slug: str):
             ],
             order_id=ps_ref,
             admin_id=store_admin_id,
+            afa_admin_overdraft=admin_wallet_debit_total,
             source="store_afa_registration",
             note="Store AFA wallet debit",
             meta={
@@ -4991,6 +4992,8 @@ def _store_checkout_handler(slug: str, body: Dict[str, Any]):
             order_id=order_id,
             admin_id=order_admin_id,
             source="store_checkout",
+            afa_admin_overdraft=round(sum(_money(it.get("admin_base_amount")) for it in results
+                                         if _money(it.get("amount")) > 0 and it.get("value") == "AFA Registration"), 2),
             note="Store order wallet debit",
             meta={
                 "store_slug": slug,

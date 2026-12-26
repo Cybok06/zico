@@ -41,8 +41,6 @@ service_profits_col  = db["service_profits"]   # per-customer overrides
 users_col            = db["users"]             # for display name
 stores_col           = db["stores"]
 store_accounts_col   = db["store_accounts"]
-afa_col              = db["afa_registrations"] # AFA registrations
-balance_logs_col     = db["balance_logs"]      # wallet logs
 transactions_col     = db["transactions"]
 
 _DASHBOARD_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
@@ -55,9 +53,6 @@ _MB  = re.compile(r"(\d+(?:\.\d+)?)[\s]*MB\b", re.IGNORECASE)
 _MIN = re.compile(r"(\d+(?:\.\d+)?)[\s]*(?:MIN|MINS|MINUTE|MINUTES)\b", re.IGNORECASE)
 _PKG_TAIL = re.compile(r"\s*\(Pkg\s*\d+\)\s*$", re.IGNORECASE)
 _mapping_like = re.compile(r"^\s*\{.*\}\s*$", re.DOTALL)
-
-def _now() -> datetime:
-    return datetime.utcnow()
 
 def _to_float(x: Any) -> Optional[float]:
     """
@@ -518,106 +513,6 @@ def inject_customer_globals():
         "customer_username": uname or "Customer",
         "customer_stage_label": stage_label or "Normal Agent",
     }
-
-# ---------- API: Customer AFA Registration (charge immediately) ----------
-@customer_dashboard_bp.route("/api/afa/register", methods=["POST"])
-def api_afa_register():
-    # Auth: customers and agents
-    if session.get("role") not in {"customer", "agent"} or not session.get("user_id"):
-        return jsonify(success=False, error="Unauthorized"), 401
-
-    user_oid = ObjectId(session["user_id"])
-    admin_id = resolve_admin_id_for_user_id(users_col, user_oid)
-    if not admin_id:
-        return jsonify(success=False, error="Account is not mapped to an admin"), 400
-
-    payload = request.get_json(silent=True) or {}
-    name       = (payload.get("name") or "").strip()
-    phone      = (payload.get("phone") or "").strip()
-    dob        = (payload.get("dob") or None)
-    location   = (payload.get("location") or None)
-    ghana_card = (payload.get("ghana_card") or None)
-
-    # Basic validation
-    if not name:
-        return jsonify(success=False, error="Name is required"), 400
-    if not re.match(r"^0\d{9}$", phone):
-        return jsonify(success=False, error="Phone must be 0xxxxxxxxx"), 400
-
-    # Load AFA settings (single source of truth)
-    afa = _load_afa_settings(admin_id)
-    if not afa["is_open"]:
-        return jsonify(success=False, error="Service closed"), 400
-    if not afa["in_stock"]:
-        return jsonify(success=False, error="Out of stock"), 400
-
-    price = _to_float(afa.get("price")) or 0.0
-    if price < 0:
-        price = 0.0
-
-    now = _now()
-
-    # Atomic charge: guard against insufficient funds
-    upd = balances_col.update_one(
-        {"user_id": user_oid, "amount": {"$gte": price}},
-        {"$inc": {"amount": -price}, "$set": {"updated_at": now}, "$setOnInsert": {"admin_id": admin_id}},
-        upsert=False
-    )
-    if upd.matched_count == 0:
-        return jsonify(success=False, error="Insufficient funds"), 400
-
-    # Fetch new balance (best effort)
-    bal_doc = balances_col.find_one({"user_id": user_oid}) or {}
-    new_balance = float(bal_doc.get("amount", 0.0) or 0.0)
-
-    # Log balance change
-    actor_name = session.get("username") or session.get("email") or "customer"
-    log_doc = {
-        "user_id": user_oid,
-        "admin_id": admin_id,
-        "action": "withdraw",
-        "delta": -price,
-        "amount_before": None,  # Optional: keep None or compute preimage with find_one_and_update if required
-        "amount_after": new_balance,
-        "currency": bal_doc.get("currency", "GHS"),
-        "note": "AFA registration (customer self-charge)",
-        "actor_id": user_oid,
-        "actor_name": actor_name,
-        "created_at": now,
-    }
-    log_res = balance_logs_col.insert_one(log_doc)
-
-    # Create registration (already charged)
-    reg_doc = {
-        "customer_id": user_oid,
-        "admin_id": admin_id,
-        "name": name,
-        "phone": phone,
-        "dob": dob or None,
-        "location": location or None,
-        "ghana_card": ghana_card or None,
-
-        "status": "pending",
-        "charged": True,
-        "amount": price,                 # normalize UI amount to settings price used
-        "charged_amount": price,
-        "charged_at": now,
-        "charged_by": actor_name,
-        "charge_log_id": log_res.inserted_id,
-
-        "created_at": now,
-        "updated_at": now,
-    }
-    reg_id = afa_col.insert_one(reg_doc).inserted_id
-
-    return jsonify(
-        success=True,
-        message="Registration submitted and charged.",
-        registration_id=str(reg_id),
-        balance=new_balance,
-        price=price
-    ), 200
-
 
 @customer_dashboard_bp.route("/api/store-notifications", methods=["GET"])
 def api_store_notifications():

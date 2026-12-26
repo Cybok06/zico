@@ -17,6 +17,7 @@ from afa_settings_utils import (
     normalize_admin_level,
     save_afa_level_prices,
 )
+from afa_wallet import AfaChargeError, charge_registration
 from tenant import current_admin_id_from_session
 from profit_ledger import apply_profit_split, normalize_profit_line, profit_totals
 
@@ -247,13 +248,9 @@ def _clear_dashboard_cache_safely():
         pass
 
 
-def _afa_order_profit_line(reg: dict, amount: float, admin_oid: ObjectId | None = None) -> tuple[dict, dict]:
-    owner_admin_oid = admin_oid or reg.get("admin_id")
+def _afa_order_profit_line(reg: dict, amount: float, assigned_admin_price: float) -> tuple[dict, dict]:
     main_base_price = round(float(load_afa_base_price(default=0.0) or 0.0), 2)
-    assigned_admin_price = round(float(load_afa_admin_base_price(owner_admin_oid, users_col, default=main_base_price) or 0.0), 2)
     selling = round(float(amount or 0.0), 2)
-    if _admin_is_main(owner_admin_oid):
-        assigned_admin_price = selling
     line = {
         "phone": reg.get("phone"),
         "base_amount": assigned_admin_price,
@@ -718,107 +715,18 @@ def admin_afa_charge(reg_id):
     if reg.get("charged"):
         return jsonify(success=False, error="Already charged"), 400
 
-    owner_admin_oid = reg.get("admin_id") if isinstance(reg.get("admin_id"), ObjectId) else admin_oid
-    current_price = _settings_price(owner_admin_oid)
-
-    amount = round(float(current_price if current_price >= 0 else AMOUNT_DEFAULT), 2)
-    main_base_price = round(float(load_afa_base_price(default=0.0) or 0.0), 2)
-    admin_wallet_debit_total = 0.0
-    if not _admin_is_main(owner_admin_oid):
-        admin_wallet_debit_total = round(
-            float(load_afa_admin_base_price(owner_admin_oid, users_col, default=main_base_price) or 0.0),
-            2,
-        )
-
+    owner_admin_oid = _to_objectid(reg["admin_id"]) if reg.get("admin_id") else None
+    if not owner_admin_oid:
+        return jsonify(success=False, error="Registration owner is missing"), 400
+    amount = round(float(_settings_price(owner_admin_oid)), 2)
+    admin_wallet_debit_total = round(load_afa_admin_base_price(owner_admin_oid, users_col, default=0.0), 2)
+    if min(amount, admin_wallet_debit_total) <= 0:
+        return jsonify(success=False, error="AFA registration price is not configured."), 400
     bal = _find_balance_doc(reg.get("customer_id"), owner_admin_oid)
     if not bal:
         return jsonify(success=False, error="Customer balance not found"), 404
-
-    old_amount = float(bal.get("amount", 0.0))
-    new_amount = round(old_amount - amount, 2)
-    if new_amount < 0:
-        return jsonify(success=False, error="Insufficient funds"), 400
-
-    admin_bal = None
-    admin_old_amount = 0.0
-    admin_new_amount = 0.0
-    if admin_wallet_debit_total > 0:
-        admin_bal = balances_col.find_one({"user_id": owner_admin_oid})
-        if not admin_bal:
-            return jsonify(success=False, error="Admin wallet balance not found"), 404
-        admin_old_amount = float(admin_bal.get("amount", 0.0))
-        admin_new_amount = round(admin_old_amount - admin_wallet_debit_total, 2)
-        if admin_new_amount < 0:
-            return jsonify(success=False, error=f"Insufficient admin wallet balance. Required GHS {admin_wallet_debit_total:.2f}."), 400
-
-    # update balance
-    balances_col.update_one(
-        {"_id": bal["_id"], "admin_id": owner_admin_oid},
-        {"$set": {"amount": new_amount, "updated_at": _now()}},
-    )
-    if admin_bal:
-        balances_col.update_one(
-            {"_id": admin_bal["_id"]},
-            {"$set": {"amount": admin_new_amount, "updated_at": _now(), "admin_id": owner_admin_oid}},
-        )
-
-    # log
     actor_id, actor_name = _get_actor()
-    log_doc = {
-        "balance_id": bal["_id"],
-        "user_id": bal["user_id"],
-        "admin_id": owner_admin_oid,
-        "action": "withdraw",
-        "delta": -amount,
-        "amount_before": old_amount,
-        "amount_after": new_amount,
-        "currency": bal.get("currency", "GHS"),
-        "note": f"AFA registration charge ({reg_id})",
-        "actor_id": ObjectId(actor_id) if actor_id else None,
-        "actor_name": actor_name,
-        "created_at": _now(),
-    }
-    log_res = balance_logs_col.insert_one(log_doc)
-    admin_log_id = None
-    if admin_bal and admin_wallet_debit_total > 0:
-        admin_log_doc = {
-            "balance_id": admin_bal["_id"],
-            "user_id": owner_admin_oid,
-            "admin_id": owner_admin_oid,
-            "action": "purchase_debit",
-            "delta": -admin_wallet_debit_total,
-            "amount_before": admin_old_amount,
-            "amount_after": admin_new_amount,
-            "currency": admin_bal.get("currency", "GHS"),
-            "note": f"AFA registration admin base debit ({reg_id})",
-            "order_id": f"AFA-{str(oid)}",
-            "source": "admin_afa_registration",
-            "labels": ["admin_base_debit", "afa_registration_debit"],
-            "actor_id": ObjectId(actor_id) if actor_id else None,
-            "actor_name": actor_name,
-            "created_at": _now(),
-        }
-        admin_log_id = balance_logs_col.insert_one(admin_log_doc).inserted_id
-
-    # mark registration as charged and persist the settings price used
-    afa_col.update_one(
-        _scope_query({"_id": oid}),
-        {
-            "$set": {
-                "charged": True,
-                "charged_amount": float(amount),
-                "admin_wallet_debit_total": admin_wallet_debit_total,
-                "charged_at": _now(),
-                "charged_by": actor_name,
-                "charge_log_id": log_res.inserted_id,
-                "admin_charge_log_id": admin_log_id,
-                "amount": float(amount),  # normalize to settings price for UI/reporting
-                "updated_at": _now(),
-            }
-        },
-    )
-
-    finalized_line, profit_split_totals = _afa_order_profit_line(reg, float(amount), owner_admin_oid)
+    finalized_line, profit_split_totals = _afa_order_profit_line(reg, amount, admin_wallet_debit_total)
     now = _now()
     order_id = f"AFA-{str(oid)}"
     order_doc = {
@@ -856,11 +764,14 @@ def admin_afa_charge(reg_id):
         "created_at": reg.get("created_at") or now,
         "updated_at": now,
     }
-    orders_col.update_one(
-        {"order_id": order_id},
-        {"$setOnInsert": order_doc},
-        upsert=True,
-    )
+    try:
+        charge_registration(
+            {**reg, "charged_by": actor_name}, order_doc, bal,
+            {"source": "admin_afa_registration", "actor_id": _to_objectid(actor_id) if actor_id else None, "actor_name": actor_name},
+            new=False,
+        )
+    except AfaChargeError as exc:
+        return jsonify(success=False, error=str(exc)), 400
     _clear_dashboard_cache_safely()
 
     return jsonify(success=True, message="Customer charged successfully.")
